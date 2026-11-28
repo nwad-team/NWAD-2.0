@@ -16,7 +16,7 @@ from tqdm import tqdm
 
 from data.data_loading import CONFIG_CLASSES, encode_labels, load_train_validation
 from data.preprocessing import build_preprocessor
-from eval import evaluate
+from utilis.eval import evaluate
 from models.MLP import MLPClassifier
 from utilis.loss import ClassificationLoss, JointLoss
 from utilis.metrics import macro_f1
@@ -28,17 +28,16 @@ def parse_args():
     parser.add_argument("--dataset", type=str, choices=["A", "A-Smote", "C", "C-Smote"], required=True, help="Dataset configuration to load.")
     parser.add_argument("--feature-set", type=str, choices=["behavioral", "shortcut", "combined"], default="behavioral", help="Feature group to load (default: behavioral).")
     parser.add_argument("--batch-size", "-b", type=int, default=256, help="Mini-batch size (default: 256).")
-    parser.add_argument("--epochs", type=int, default=250, metavar="N", help="Number of epochs to train (default: 100).")
+    parser.add_argument("--epochs", type=int, default=250, metavar="N", help="Number of epochs to train (default: 250).")
     parser.add_argument("--lr", type=float, default=1e-3, metavar="LR", help="AdamW learning rate (default: 1e-3).")
     parser.add_argument("--weight-decay", type=float, default=1e-4, help="AdamW decoupled weight decay (default: 1e-4).")
-    parser.add_argument("--min-delta", type=float, default=1e-4, help="Minimum Macro-F1 gain that counts as an improvement (default: 1e-4).")
-    parser.add_argument("--hidden-dims", type=int, nargs="+", default=[512, 256, 128, 64], help="Hidden layer widths (default: 256 128).")
+    parser.add_argument("--hidden-dims", type=int, nargs="+", default=[512, 256, 128, 64], help="Hidden layer widths (default: 512 256 128 64).")
     parser.add_argument("--embedding-dim", type=int, default=32, help="Embedding (penultimate layer) dimension (default: 32).")
     parser.add_argument("--dropout", type=float, default=0.05, help="Dropout after each hidden layer (default: 0.05).")
     parser.add_argument("--loss", type=str, choices=["ce", "center"], default="ce", help="Training objective: plain cross-entropy or CE + lambda * center loss (default: ce).")
     parser.add_argument("--center-lambda", type=float, default=0.01, help="Weight of the center-loss term (default: 0.01). Only used with --loss center.")
     parser.add_argument("--center-lr", type=float, default=0.5, help="SGD learning rate for the class centers (default: 0.5, as in Wen et al. 2016).")
-    parser.add_argument("--label-smoothing", type=float, default=0.1, help="Label-smoothing factor for training cross-entropy (default: 0; try 0.05).")
+    parser.add_argument("--label-smoothing", type=float, default=0.1, help="Label-smoothing factor for training cross-entropy (default: 0.1).")
     parser.add_argument("--classifier-init-scale", type=float, default=0.1, help="Scale applied to the classifier's initial weights and bias (default: 0.1).")
     parser.add_argument("--num-workers", "-j", type=int, default=0, help="DataLoader workers (default: 0; the data is already an in-memory tensor).")
     parser.add_argument("--precision", type=lambda value: value.upper(), choices=["FP32", "FP16", "BF16"], default="FP32", help="Requested training precision; AMP is used for FP16/BF16 on CUDA.")
@@ -335,7 +334,7 @@ def main():
 
         scheduler.step()
 
-        improved = val_macro_f1 > best_val_macro_f1 + args.min_delta
+        improved = val_macro_f1 > best_val_macro_f1
         if improved:
             best_val_macro_f1 = val_macro_f1
             best_epoch = epoch

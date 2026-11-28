@@ -11,6 +11,27 @@ from imblearn.over_sampling import SMOTENC
 
 
 # ============================================================
+# Project history and contribution
+#
+# This final preprocessing script builds on the data work and
+# exploratory analysis contributed by Victor Martinez and Oscar Juarez.
+# Victor's project notebooks documented early dataset exploration
+# and feature-group experiments, including Random Forest checks of
+# shortcut-related and behavioral features. Oscar's data-loading
+# work helped establish how the UNSW-NB15 files are combined and
+# how their labels and missing values are handled.
+#
+# Those contributions made it possible to develop a repeatable
+# preprocessing step for the final NWAD 2.0 pipeline. This Python
+# file is the runnable implementation that creates the A and C
+# configurations, their train/validation/test splits, and the
+# training-only SMOTENC variants. This note credits the earlier
+# work as the project's foundation; it does not claim that every
+# line here was copied directly from a notebook.
+# ============================================================
+
+
+# ============================================================
 # Configuration
 # ============================================================
 
@@ -205,9 +226,11 @@ def load_raw_dataset() -> pd.DataFrame:
             f"Missing expected categorical columns: {missing_cat}"
         )
 
-    print(f"\nLoaded dataset: {len(df):,} rows")
-    print("\nOriginal class distribution:")
-    print(df[TARGET_COLUMN].value_counts().sort_index())
+    class_counts = df[TARGET_COLUMN].value_counts().sort_index()
+    print(f"\nLoaded cleaned dataset: {len(df):,} flows")
+    print("Class counts after label normalization and cleaning (before experimental sampling):")
+    print(class_counts.rename_axis("Class").to_frame("Flows").to_string())
+    print(f"Total flows across classes: {int(class_counts.sum()):,}")
 
     return df
 

@@ -89,7 +89,15 @@ def plot_tradeoff_curves(curves: dict, chosen: dict, title: str, save_path=None,
 
     plt = _pyplot(show)
     fig, ax = plt.subplots(figsize=(7, 5.5))
-    colors = {"confidence": "tab:orange", "distance": "tab:blue", "combined": "tab:green", "anomaly": "tab:purple"}
+    colors = {
+        "confidence": "tab:orange", "entropy": "tab:orange",
+        "distance": "tab:blue", "benign_distance": "tab:blue",
+        "combined": "tab:green", "anomaly": "tab:purple",
+        "uncertainty_only": "tab:orange", "distance_only": "tab:blue",
+        "benign_distance_only": "tab:blue",
+        "uncertainty_and_distance": "tab:green",
+        "uncertainty_and_benign_distance": "tab:green",
+    }
 
     for method, points in curves.items():
         ax.plot(points[:, 0], points[:, 1], label=method, color=colors.get(method), linewidth=1.8)
@@ -109,24 +117,75 @@ def plot_tradeoff_curves(curves: dict, chosen: dict, title: str, save_path=None,
     _finish(fig, plt, save_path, show)
 
 
-def plot_score_histograms(known: dict, unknown: dict, thresholds: dict, title: str, save_path=None, show: bool = True):
+def plot_score_histograms(
+    known: dict,
+    unknown: dict,
+    thresholds: dict,
+    title: str,
+    save_path=None,
+    show: bool = True,
+    uncertainty: str = "confidence",
+    mode: str = "unknown",
+):
+    """Plot the selected uncertainty and geometric scores for validation data.
+
+    Accepts current threshold names as well as the historical tau_c/tau_h/tau_d/tau_b keys.
+    """
+    if uncertainty not in ("confidence", "entropy"):
+        raise ValueError("uncertainty must be 'confidence' or 'entropy'.")
+    if mode not in ("unknown", "anomaly"):
+        raise ValueError("mode must be 'unknown' or 'anomaly'.")
 
     plt = _pyplot(show)
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.2))
 
+    uncertainty_key = "confidence" if uncertainty == "confidence" else "entropy"
+    if uncertainty_key == "confidence" and uncertainty_key not in known:
+        uncertainty_key = "conf"
+    uncertainty_threshold = thresholds.get(
+        "confidence_threshold" if uncertainty == "confidence" else "normalized_entropy_threshold",
+        thresholds.get("tau_c" if uncertainty == "confidence" else "tau_h"),
+    )
+    distance_key = "dist_pred" if mode == "unknown" else "dist_benign"
+    distance_threshold = thresholds.get(
+        "distance_threshold",
+        thresholds.get("tau_d" if mode == "unknown" else "tau_b"),
+    )
+    distance_label = (
+        "Normalized distance to predicted-class centroid"
+        if mode == "unknown" else "Normalized distance to Benign centroid"
+    )
     panels = [
-        ("conf", "Max softmax confidence", thresholds.get("tau_c"), np.linspace(0, 1, 51)),
-        ("dist_pred", "Normalized distance to predicted-class centroid", thresholds.get("tau_d"), None),
+        (
+            uncertainty_key,
+            "Maximum predicted probability" if uncertainty == "confidence" else "Normalized Shannon entropy",
+            uncertainty_threshold,
+            np.linspace(0.0, 1.0, 51),
+        ),
+        (distance_key, distance_label, distance_threshold, None),
     ]
 
-    for ax, (key, label, tau, bins) in zip(axes, panels):
+    for ax, (key, label, threshold, bins) in zip(axes, panels):
+        known_values = np.asarray(known[key], dtype=float)
+        unknown_values = np.asarray(unknown[key], dtype=float)
         if bins is None:
-            upper = np.quantile(np.concatenate([known[key], unknown[key]]), 0.99)
-            bins = np.linspace(0, upper, 51)
-        ax.hist(np.clip(known[key], bins[0], bins[-1]), bins=bins, alpha=0.6, density=True, label="known classes", color="tab:blue")
-        ax.hist(np.clip(unknown[key], bins[0], bins[-1]), bins=bins, alpha=0.6, density=True, label="DoS (pseudo-unknown)", color="tab:red")
-        if tau is not None and np.isfinite(tau) and tau > 0:
-            ax.axvline(tau, color="black", linestyle="--", linewidth=1.2, label=f"threshold {tau:.3f}")
+            visible_max = float(np.quantile(np.concatenate([known_values, unknown_values]), 0.99))
+            if not np.isfinite(visible_max) or visible_max <= 0.0:
+                visible_max = 1.0
+            bins = np.linspace(0.0, visible_max, 51)
+
+        ax.hist(np.clip(known_values, bins[0], bins[-1]), bins=bins, alpha=0.6, density=True,
+                label="known classes", color="tab:blue")
+        ax.hist(np.clip(unknown_values, bins[0], bins[-1]), bins=bins, alpha=0.6, density=True,
+                label="DoS (pseudo-unknown)", color="tab:red")
+        if threshold is not None and np.isfinite(threshold):
+            if bins[0] <= threshold <= bins[-1]:
+                ax.axvline(threshold, color="black", linestyle="--", linewidth=1.2,
+                           label=f"threshold {threshold:.3f}")
+            else:
+                ax.plot([], [], color="black", linestyle="--", linewidth=1.2,
+                        label=f"threshold {threshold:.3f} (outside view)")
+        ax.set_xlim(float(bins[0]), float(bins[-1]))
         ax.set_xlabel(label)
         ax.set_ylabel("Density")
         ax.legend()

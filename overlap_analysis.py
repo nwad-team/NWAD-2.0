@@ -1,10 +1,3 @@
-"""
-Data only:
-    python overlap_analysis.py --dataset C
-With the model:
-    python overlap_analysis.py --dataset C --experiment checkpoints/C_behavioral_ce --metric mahalanobis
-"""
-
 import argparse
 from pathlib import Path
 
