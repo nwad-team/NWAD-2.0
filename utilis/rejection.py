@@ -1,29 +1,3 @@
-"""Open-set rejection rules, threshold search and metrics.
-
-Two modes share this file:
-
-UNKNOWN mode (one centroid per known class)
-    pred   = argmax softmax(logits)          conf = max softmax(logits)
-    d_pred = ||z - mu_pred|| / scale_pred    (distance to the PREDICTED class only)
-
-    confidence: accept iff conf >= tau_c
-    distance:   accept iff d_pred <= tau_d
-    combined:   accept iff conf >= tau_c and d_pred <= tau_d
-    accepted -> pred, otherwise -> UNKNOWN
-
-ANOMALY mode (only the Benign centroid)
-    H   = entropy(softmax(logits)) / log(C)  (0 = certain, 1 = uniform)
-    d_B = ||z - mu_Benign|| / scale_Benign   (distance to Benign only)
-
-    flag iff H >= tau_h and d_B > tau_b
-    flagged -> ANOMALY, otherwise -> pred
-
-In both modes the distance is divided by a scale: the q-quantile (default 0.95)
-of the training distances of that class to its own centroid. A normalized
-distance of 1.0 therefore means "as far as the 95th-percentile training sample
-of that class"; 2.0 means twice that radius.
-"""
-
 import numpy as np
 import pandas as pd
 from sklearn.metrics import f1_score, roc_auc_score
@@ -32,11 +6,9 @@ from utilis.experiment import ANOMALY_LABEL, BENIGN_CLASS, PSEUDO_UNKNOWN_CLASS,
 
 METHODS = ("confidence", "distance", "combined")
 METRICS = ("euclidean", "mahalanobis")
+UNCERTAINTY_SCORES = ("confidence", "entropy")
+REJECTION_MODES = ("unknown", "anomaly")
 
-
-# ---------------------------------------------------------------------------
-# Distances
-# ---------------------------------------------------------------------------
 
 def _regularized_inverse(covariance: np.ndarray, ridge: float) -> np.ndarray:
     dim = covariance.shape[0]
@@ -45,11 +17,6 @@ def _regularized_inverse(covariance: np.ndarray, ridge: float) -> np.ndarray:
 
 
 class CentroidModel:
-    """One centroid per known class (UNKNOWN mode).
-
-    Mahalanobis uses one covariance shared by all classes (pooled within-class),
-    as in Lee et al., NeurIPS 2018.
-    """
 
     def __init__(self, metric: str = "euclidean", quantile: float = 0.95, ridge: float = 1e-6):
         if metric not in METRICS:
@@ -113,11 +80,6 @@ class CentroidModel:
 
 
 class BenignReference:
-    """A single reference point: the Benign centroid (ANOMALY mode).
-
-    Mahalanobis uses Benign's OWN covariance, so "far" means far along the
-    directions in which benign traffic normally does not vary.
-    """
 
     def __init__(self, metric: str = "euclidean", quantile: float = 0.95, ridge: float = 1e-6):
         if metric not in METRICS:
@@ -174,10 +136,6 @@ class BenignReference:
         return model
 
 
-# ---------------------------------------------------------------------------
-# Scores
-# ---------------------------------------------------------------------------
-
 def softmax(logits: np.ndarray) -> np.ndarray:
     shifted = logits - logits.max(axis=1, keepdims=True)
     exp = np.exp(shifted)
@@ -185,9 +143,279 @@ def softmax(logits: np.ndarray) -> np.ndarray:
 
 
 def normalized_entropy(probs: np.ndarray) -> np.ndarray:
-    """Shannon entropy divided by log(C): 0 = one-hot, 1 = uniform."""
+
+    probs = np.asarray(probs, dtype=np.float64)
+    if probs.ndim != 2 or probs.shape[1] < 2:
+        raise ValueError("probs must have shape (n_samples, n_classes>=2).")
+    if not np.isfinite(probs).all() or np.any(probs < 0.0):
+        raise ValueError("probs must contain finite, non-negative values.")
+    totals = probs.sum(axis=1, keepdims=True)
+    if np.any(totals <= 0.0):
+        raise ValueError("Each probability row must have a positive sum.")
+    probs = probs / totals
     entropy = -(probs * np.log(np.clip(probs, 1e-12, 1.0))).sum(axis=1)
-    return entropy / np.log(probs.shape[1])
+    return np.clip(entropy / np.log(probs.shape[1]), 0.0, 1.0)
+
+
+def scores_from_probabilities(probabilities: np.ndarray) -> dict[str, np.ndarray]:
+
+    probs = np.asarray(probabilities, dtype=np.float64)
+    if probs.ndim != 2 or probs.shape[0] == 0 or probs.shape[1] < 2:
+        raise ValueError("probabilities must have shape (n_samples>0, n_classes>=2).")
+    if not np.isfinite(probs).all() or np.any(probs < 0.0):
+        raise ValueError("probabilities must be finite and non-negative.")
+    totals = probs.sum(axis=1, keepdims=True)
+    if np.any(totals <= 0.0):
+        raise ValueError("Each probability row must have a positive sum.")
+    probs = probs / totals
+    confidence = probs.max(axis=1)
+    entropy = normalized_entropy(probs)
+    return {
+        "probabilities": probs,
+        "pred": probs.argmax(axis=1),
+        "confidence": confidence,
+        "entropy": entropy,
+        # Preserve the keys used by historical plotting and JSON consumers.
+        "conf": confidence,
+    }
+
+
+def scores_from_logits(logits: np.ndarray) -> dict[str, np.ndarray]:
+    """Build shared confidence and entropy scores from classifier logits."""
+    return scores_from_probabilities(softmax(np.asarray(logits, dtype=np.float64)))
+
+
+def uncertainty_rejected(values: np.ndarray, uncertainty: str, threshold: float, mode: str) -> np.ndarray:
+    """Return the samples rejected by one uncertainty score.
+
+    UNKNOWN accepts confidence >= threshold or entropy <= threshold.
+    ANOMALY flags confidence < threshold or entropy >= threshold.
+    """
+    if uncertainty not in UNCERTAINTY_SCORES:
+        raise ValueError(f"uncertainty must be one of {UNCERTAINTY_SCORES}.")
+    if mode not in REJECTION_MODES:
+        raise ValueError(f"mode must be one of {REJECTION_MODES}.")
+    values = np.asarray(values, dtype=np.float64)
+    if not np.isfinite(values).all():
+        raise ValueError("uncertainty scores must be finite.")
+    if uncertainty == "confidence":
+        return values < threshold
+    return values >= threshold if mode == "anomaly" else values > threshold
+
+
+def uncertainty_threshold_name(uncertainty: str) -> str:
+    if uncertainty == "confidence":
+        return "confidence_threshold"
+    if uncertainty == "entropy":
+        return "normalized_entropy_threshold"
+    raise ValueError(f"uncertainty must be one of {UNCERTAINTY_SCORES}.")
+
+
+def _rule_rejected(
+    scores: dict[str, np.ndarray], mode: str, uncertainty: str | None,
+    uncertainty_threshold: float | None, distance_key: str | None,
+    distance_threshold: float | None, require_agreement: bool = False,
+) -> np.ndarray:
+    if mode not in REJECTION_MODES:
+        raise ValueError(f"mode must be one of {REJECTION_MODES}.")
+    n = len(scores["pred"])
+    uncertainty_flag = np.zeros(n, dtype=bool)
+    distance_flag = np.zeros(n, dtype=bool)
+    if uncertainty is not None:
+        if uncertainty_threshold is None:
+            raise ValueError("An uncertainty threshold is required when uncertainty is selected.")
+        key = "confidence" if uncertainty == "confidence" else "entropy"
+        uncertainty_flag = uncertainty_rejected(scores[key], uncertainty, uncertainty_threshold, mode)
+    if distance_key is not None:
+        if distance_threshold is None:
+            raise ValueError("A distance threshold is required when distance is selected.")
+        distance_flag = np.asarray(scores[distance_key]) > distance_threshold
+        if require_agreement and mode == "unknown":
+            distance_flag |= ~np.asarray(scores["agree"], dtype=bool)
+    if uncertainty is None and distance_key is None:
+        raise ValueError("At least one rejection criterion must be selected.")
+    if uncertainty is None:
+        return distance_flag
+    if distance_key is None:
+        return uncertainty_flag
+    # UNKNOWN accepts only if all acceptance gates pass; ANOMALY requires
+    # uncertainty and distance to Benign to flag the sample together.
+    return uncertainty_flag | distance_flag if mode == "unknown" else uncertainty_flag & distance_flag
+
+
+def rule_tradeoff_curve(
+    known: dict[str, np.ndarray], pseudo_unknown: dict[str, np.ndarray], *,
+    mode: str, uncertainty: str | None, distance_key: str | None,
+    distance_threshold: float | None = None, require_agreement: bool = False,
+    n_points: int = 101,
+) -> np.ndarray:
+    """Sweep a selected rule's threshold on known validation scores.
+
+    For a combined rule, hold its calibrated geometric threshold fixed while
+    sweeping uncertainty. For a distance-only rule, sweep distance instead.
+    Returns (known FRR, DoS rejection) points.
+    """
+    if n_points < 2:
+        raise ValueError("n_points must be at least 2.")
+    if uncertainty is None and distance_key is None:
+        raise ValueError("At least one rejection criterion must be selected.")
+    if uncertainty is not None:
+        thresholds = np.unique(np.quantile(
+            np.asarray(known[uncertainty], dtype=np.float64), np.linspace(0.0, 1.0, n_points)
+        ))
+    else:
+        thresholds = np.unique(np.quantile(
+            np.asarray(known[distance_key], dtype=np.float64), np.linspace(0.0, 1.0, n_points)
+        ))
+
+    points = []
+    for threshold in thresholds:
+        u_threshold = float(threshold) if uncertainty is not None else None
+        d_threshold = distance_threshold if uncertainty is not None else float(threshold)
+        known_rejected = _rule_rejected(
+            known, mode, uncertainty, u_threshold, distance_key, d_threshold, require_agreement
+        )
+        dos_rejected = _rule_rejected(
+            pseudo_unknown, mode, uncertainty, u_threshold, distance_key, d_threshold, require_agreement
+        )
+        points.append((float(known_rejected.mean()), float(dos_rejected.mean())))
+    return np.asarray(sorted(points), dtype=np.float64)
+
+
+def apply_calibrated_rule(
+    scores: dict[str, np.ndarray], class_names: list[str], mode: str,
+    uncertainty: str | None, uncertainty_threshold: float | None,
+    distance_key: str | None = None, distance_threshold: float | None = None,
+    require_agreement: bool = False,
+) -> np.ndarray:
+    """Apply a v2 UNKNOWN or ANOMALY rule, returning known labels or reject label."""
+    rejected = _rule_rejected(
+        scores, mode, uncertainty, uncertainty_threshold, distance_key,
+        distance_threshold, require_agreement,
+    )
+    predicted = np.asarray(class_names, dtype=object)[scores["pred"]]
+    reject_label = UNKNOWN_LABEL if mode == "unknown" else ANOMALY_LABEL
+    return np.where(rejected, reject_label, predicted)
+
+
+def _threshold_candidates(values: np.ndarray, uncertainty: str | None, mode: str,
+                          max_frr: float, n_grid: int, fixed: float | None) -> np.ndarray:
+    if fixed is not None:
+        return np.asarray([float(fixed)])
+    if uncertainty is None:
+        # Geometric rules reject points above the distance threshold.
+        q = np.linspace(0.0, max_frr, n_grid)
+        return np.unique(np.quantile(values, 1.0 - q))
+    if mode == "anomaly":
+        q = np.linspace(0.0, 1.0, n_grid) if max_frr > 0 and uncertainty == "entropy" else np.linspace(0.0, max_frr, n_grid)
+    else:
+        q = np.linspace(0.0, max_frr, n_grid)
+    if uncertainty == "confidence":
+        return np.unique(np.quantile(values, q))
+    return np.unique(np.quantile(values, 1.0 - q))
+
+
+def calibrate_rule(
+    known: dict[str, np.ndarray], pseudo_unknown: dict[str, np.ndarray], *,
+    mode: str, uncertainty: str | None, use_distance: bool,
+    distance_key: str | None, max_frr: float = 0.05, n_grid: int = 51,
+    uncertainty_threshold: float | None = None, distance_threshold: float | None = None,
+    require_agreement: bool = False,
+) -> dict:
+    """Select thresholds on validation known/DoS scores under a global known FRR budget.
+
+    UNKNOWN combined rejection is uncertainty failure OR distance failure.
+    ANOMALY combined detection is uncertainty failure AND Benign-distance failure.
+    The DoS scores are used only as the objective, never to construct candidates.
+    """
+    if mode not in REJECTION_MODES:
+        raise ValueError(f"mode must be one of {REJECTION_MODES}.")
+    if uncertainty is not None and uncertainty not in UNCERTAINTY_SCORES:
+        raise ValueError(f"uncertainty must be one of {UNCERTAINTY_SCORES}.")
+    if not 0.0 < max_frr < 1.0:
+        raise ValueError("max_frr must be in (0, 1).")
+    if n_grid < 2:
+        raise ValueError("n_grid must be at least 2.")
+    if len(known["pred"]) == 0 or len(pseudo_unknown["pred"]) == 0:
+        raise ValueError("Calibration needs known and pseudo-unknown validation samples.")
+    if use_distance and distance_key is None:
+        raise ValueError("distance_key is required when use_distance=True.")
+    if not use_distance and distance_threshold is not None:
+        raise ValueError("distance_threshold was provided but this rule does not use distance.")
+
+    u_values = None if uncertainty is None else np.asarray(known[uncertainty], dtype=np.float64)
+    d_values = np.asarray(known[distance_key], dtype=np.float64) if use_distance else None
+    if u_values is not None and not np.isfinite(u_values).all():
+        raise ValueError("known uncertainty scores must be finite.")
+    if d_values is not None and not np.isfinite(d_values).all():
+        raise ValueError("known distances must be finite.")
+    if use_distance and not np.isfinite(np.asarray(pseudo_unknown[distance_key], dtype=np.float64)).all():
+        raise ValueError("pseudo-unknown distances must be finite.")
+    if uncertainty is not None and not np.isfinite(np.asarray(pseudo_unknown[uncertainty], dtype=np.float64)).all():
+        raise ValueError("pseudo-unknown uncertainty scores must be finite.")
+
+    # For ANOMALY conjunction, broad candidate ranges are needed: either
+    # component may flag many known samples while their intersection stays small.
+    if mode == "anomaly" and use_distance and uncertainty is not None:
+        if uncertainty_threshold is None:
+            q = np.linspace(0.0, 1.0, n_grid)
+            u_grid = np.unique(np.quantile(u_values, q if uncertainty == "confidence" else 1.0 - q))
+        else:
+            u_grid = np.asarray([float(uncertainty_threshold)])
+        if distance_threshold is None:
+            d_grid = np.unique(np.quantile(d_values, np.linspace(0.0, 1.0, n_grid)))
+        else:
+            d_grid = np.asarray([float(distance_threshold)])
+    else:
+        u_grid = (np.asarray([None], dtype=object) if uncertainty is None else
+                  _threshold_candidates(u_values, uncertainty, mode, max_frr, n_grid, uncertainty_threshold))
+        d_grid = (_threshold_candidates(d_values, None, mode, max_frr, n_grid, distance_threshold)
+                  if use_distance else np.asarray([None], dtype=object))
+
+    best = None
+    for u_threshold in u_grid:
+        for d_threshold in d_grid:
+            u_threshold = None if u_threshold is None else float(u_threshold)
+            d_threshold = None if d_threshold is None else float(d_threshold)
+            known_rejected = _rule_rejected(known, mode, uncertainty, u_threshold,
+                                             distance_key if use_distance else None,
+                                             d_threshold, require_agreement)
+            frr = float(known_rejected.mean())
+            if frr > max_frr + 1e-12:
+                continue
+            pseudo_rejected = _rule_rejected(pseudo_unknown, mode, uncertainty, u_threshold,
+                                              distance_key if use_distance else None,
+                                              d_threshold, require_agreement)
+            unknown_rate = float(pseudo_rejected.mean())
+            key = (unknown_rate, -frr)
+            if best is None or key > best[0]:
+                best = (key, u_threshold, d_threshold, known_rejected, pseudo_rejected)
+
+    if best is None:
+        return {"feasible": False, "mode": mode, "uncertainty_score": uncertainty}
+
+    _, u_threshold, d_threshold, known_rejected, pseudo_rejected = best
+    thresholds = {}
+    if uncertainty is not None:
+        thresholds[uncertainty_threshold_name(uncertainty)] = u_threshold
+    if use_distance:
+        thresholds["distance_threshold"] = d_threshold
+    return {
+        "feasible": True,
+        "selection": "manual" if (uncertainty_threshold is not None and (not use_distance or distance_threshold is not None))
+                    or (uncertainty is None and distance_threshold is not None) else "search",
+        "mode": mode,
+        "uncertainty_score": uncertainty,
+        "thresholds": thresholds,
+        "known_false_rejection": float(known_rejected.mean()),
+        "pseudo_unknown_rejection": float(pseudo_rejected.mean()),
+        "sample_counts": {
+            "known_validation": int(len(known_rejected)),
+            "known_rejected": int(known_rejected.sum()),
+            "dos_pseudo_unknown_validation": int(len(pseudo_rejected)),
+            "dos_rejected": int(pseudo_rejected.sum()),
+        },
+    }
 
 
 def compute_scores(logits: np.ndarray, embeddings: np.ndarray, centroids: CentroidModel) -> dict:
@@ -220,10 +448,6 @@ def compute_anomaly_scores(logits: np.ndarray, embeddings: np.ndarray, benign: B
 def subset(scores: dict, mask: np.ndarray) -> dict:
     return {key: value[mask] for key, value in scores.items()}
 
-
-# ---------------------------------------------------------------------------
-# Decision rules
-# ---------------------------------------------------------------------------
 
 def accept_mask(scores: dict, method: str, tau_c: float, tau_d: float, require_agreement: bool = False) -> np.ndarray:
     """UNKNOWN mode: True where the prediction is kept."""
@@ -260,18 +484,9 @@ def apply_anomaly_rule(scores: dict, class_names: list[str], tau_h: float, tau_b
     return np.where(flagged, ANOMALY_LABEL, names)
 
 
-# ---------------------------------------------------------------------------
-# Threshold search under a false-rejection budget
-# ---------------------------------------------------------------------------
-
 def search_thresholds(known: dict, unknown: dict, method: str, max_frr: float, require_agreement: bool = False, n_grid: int = 51,
                       tau_c: float | None = None, tau_d: float | None = None) -> dict:
-    """UNKNOWN mode: maximize pseudo-unknown rejection with known FRR <= max_frr.
 
-    Candidates are quantiles of the known-class scores. Each score alone may not
-    reject more than max_frr of the knowns, so the grid spans quantiles 0..max_frr.
-    A threshold passed as tau_c / tau_d is kept fixed and only the other is searched.
-    """
     q = np.linspace(0.0, max_frr, n_grid)[1:]
     uses_c = method in ("confidence", "combined")
     uses_d = method in ("distance", "combined")
@@ -317,15 +532,7 @@ def search_thresholds(known: dict, unknown: dict, method: str, max_frr: float, r
 
 def search_anomaly_thresholds(known: dict, unknown: dict, max_frr: float, n_grid: int = 51,
                               tau_h: float | None = None, tau_b: float | None = None) -> dict:
-    """ANOMALY mode: maximize the share of DoS flagged with known false flags <= max_frr.
 
-    Free thresholds sweep the full range of the known-class scores, because a
-    low entropy threshold can still be feasible when the Benign-distance
-    threshold protects most known samples (and vice versa). A threshold passed
-    as tau_h / tau_b is kept fixed. Fixing tau_b by hand is recommended: the
-    free search can place it inside the cloud of attacks, where it no longer
-    means "far from Benign" but just fits the pseudo-unknown.
-    """
     q = np.linspace(0.0, 1.0, n_grid)
     tau_h_grid = np.array([tau_h]) if tau_h is not None else np.unique(np.concatenate([np.quantile(known["entropy"], q), [np.inf]]))
     tau_b_grid = np.array([tau_b]) if tau_b is not None else np.unique(np.concatenate([[0.0], np.quantile(known["dist_benign"], q)]))
@@ -398,18 +605,17 @@ def auroc(known: dict, unknown: dict) -> dict:
     def score(key, sign=1.0):
         return float(roc_auc_score(y, sign * np.concatenate([known[key], unknown[key]])))
 
-    result = {"confidence": score("conf", -1.0)}
-    if "dist_pred" in known:
-        result["distance"] = score("dist_pred")
+    result = {}
+    if "conf" in known:
+        result["confidence"] = score("conf", -1.0)
     if "entropy" in known:
         result["entropy"] = score("entropy")
+    if "dist_pred" in known:
+        result["distance"] = score("dist_pred")
+    if "dist_benign" in known:
         result["benign_distance"] = score("dist_benign")
     return result
 
-
-# ---------------------------------------------------------------------------
-# Open-set metrics
-# ---------------------------------------------------------------------------
 
 def open_set_report(true_labels, final_labels, closed_labels, class_names: list[str], reject_label: str = UNKNOWN_LABEL) -> dict:
     """Metrics for the three goals: attack detection, known-class classification
@@ -430,7 +636,7 @@ def open_set_report(true_labels, final_labels, closed_labels, class_names: list[
         "closed_set_macro_f1": float(f1_score(true_labels[known], closed_labels[known], labels=class_names, average="macro", zero_division=0)),
         "open_set_macro_f1": float(f1_score(true_labels[known], final_labels[known], labels=class_names, average="macro", zero_division=0)),
         "false_rejection_rate": float(rejected[known].mean()),
-        "accuracy_on_accepted": float((final_labels == true_labels)[known & ~rejected].mean()) if np.any(known & ~rejected) else float("nan"),
+        "accuracy_on_accepted": float((final_labels == true_labels)[known & ~rejected].mean()) if np.any(known & ~rejected) else None,
     }
 
     for name, mask in (("pseudo_unknown_DoS", pseudo), ("real_unknown", real_unknown)):
@@ -460,6 +666,30 @@ def open_set_report(true_labels, final_labels, closed_labels, class_names: list[
             "sent_to_triage_rate": float(rejected[attack].mean()),
         }
 
+    # Explicit per-category counts and rates make aggregate FRR and benign
+    # false alarms auditable without changing the historical report fields.
+    by_category = {}
+    for category in pd.unique(true_labels):
+        mask = true_labels == category
+        category_rejected = rejected[mask]
+        entry = {
+            "sample_count": int(mask.sum()),
+            "rejected_count": int(category_rejected.sum()),
+            "accepted_count": int((~category_rejected).sum()),
+            "rejection_rate": float(category_rejected.mean()),
+        }
+        if category in class_names:
+            entry["known_class_false_rejection_rate"] = entry["rejection_rate"]
+        else:
+            entry["false_acceptance_count"] = int((~category_rejected).sum())
+            entry["false_acceptance_rate"] = float((~category_rejected).mean())
+        if category == BENIGN_CLASS:
+            benign_attack_prediction = (~rejected[mask]) & (final_labels[mask] != BENIGN_CLASS)
+            entry["benign_false_alarm_count"] = int(benign_attack_prediction.sum())
+            entry["benign_false_alarm_rate"] = float(benign_attack_prediction.mean())
+        by_category[str(category)] = entry
+    report["by_category"] = by_category
+
     return report
 
 
@@ -485,7 +715,10 @@ def format_report(report: dict) -> str:
     lines.append(
         f"  Known ({k['n']}): closed-set macro-F1 {k['closed_set_macro_f1']:.4f} | "
         f"open-set macro-F1 {k['open_set_macro_f1']:.4f} | "
-        f"{word} {k['false_rejection_rate']:.2%} | accuracy on accepted {k['accuracy_on_accepted']:.4f}"
+        f"{word} {k['false_rejection_rate']:.2%} | accuracy on accepted "
+        f"{k['accuracy_on_accepted']:.4f}" if k["accuracy_on_accepted"] is not None else
+        f"  Known ({k['n']}): closed-set macro-F1 {k['closed_set_macro_f1']:.4f} | "
+        f"open-set macro-F1 {k['open_set_macro_f1']:.4f} | {word} {k['false_rejection_rate']:.2%} | accuracy on accepted n/a"
     )
     for name, label in (("pseudo_unknown_DoS", "Pseudo-unknown DoS"), ("real_unknown", "Real unknown")):
         if name in report:

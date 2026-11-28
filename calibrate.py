@@ -1,31 +1,11 @@
-"""Fit the reference centroids and set the rejection thresholds on validation data.
-
-Two modes (see utilis/rejection.py for the exact rules):
-
-  UNKNOWN mode (default): one centroid per known class, output UNKNOWN.
-      python calibrate.py --experiment checkpoints/A_ce                      # budget search
-      python calibrate.py --experiment checkpoints/A_ce --tau-c 0.75 --tau-d 1.5   # manual
-      python calibrate.py --experiment checkpoints/A_ce --tau-d 1.5                # tau_d fixed, tau_c searched
-
-  ANOMALY mode (--anomaly): only the Benign centroid, output ANOMALY.
-      python calibrate.py --experiment checkpoints/A_ce --anomaly            # budget search
-      python calibrate.py --experiment checkpoints/A_ce --anomaly --tau-h 0.4 --tau-b 2.0
-      python calibrate.py --experiment checkpoints/A_ce --anomaly --tau-b 2.0      # tau_b fixed, tau_h searched (recommended)
-
-Each threshold is either given by hand or, when omitted, searched so that at most
---max-frr of the known validation samples are rejected/flagged while as much
-DoS as possible is caught. Either way they are saved to a JSON file that
-test.py reads without changing anything:
-  rejection_<metric>.json  (UNKNOWN mode)
-  anomaly_<metric>.json    (ANOMALY mode)
-"""
-
 import argparse
+import hashlib
 import json
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 
 from utilis.experiment import (
     ANOMALY_LABEL,
@@ -37,45 +17,40 @@ from utilis.experiment import (
     load_experiment,
     load_split,
 )
-from utilis.plots import plot_anomaly_histograms, plot_outcome_table, plot_score_histograms, plot_tradeoff_curves
+from utilis.plots import (
+    plot_outcome_table,
+    plot_score_histograms,
+    plot_tradeoff_curves,
+)
 from utilis.rejection import (
-    METHODS,
     METRICS,
     BenignReference,
     CentroidModel,
-    accept_mask,
-    anomaly_mask,
-    anomaly_tradeoff_curve,
-    apply_anomaly_rule,
-    apply_rule,
+    apply_calibrated_rule,
     auroc,
-    compute_anomaly_scores,
-    compute_scores,
-    format_report,
+    calibrate_rule,
     open_set_report,
     outcome_table,
-    search_anomaly_thresholds,
-    search_thresholds,
+    scores_from_logits,
+    rule_tradeoff_curve,
     subset,
-    tradeoff_curve,
 )
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Fit centroids and set rejection thresholds on validation data.")
+    parser = argparse.ArgumentParser(description="Calibrate rejection rules on known and DoS validation samples.")
     parser.add_argument("--experiment", type=Path, required=True, help="Experiment directory written by train.py --experiment-name.")
     parser.add_argument("--checkpoint", choices=["best", "last"], default="best")
     parser.add_argument("--metric", choices=METRICS, default="euclidean", help="Distance in embedding space (default: euclidean).")
-    parser.add_argument("--anomaly", action="store_true", help="ANOMALY mode: use only the Benign centroid plus prediction entropy.")
-
-    # UNKNOWN-mode thresholds. A given value is fixed; an omitted one is searched under --max-frr.
-    parser.add_argument("--tau-c", type=float, default=None, help="UNKNOWN mode: minimum max-softmax confidence to accept (0-1).")
-    parser.add_argument("--tau-d", type=float, default=None, help="UNKNOWN mode: maximum normalized distance to the predicted-class centroid.")
-
-    # ANOMALY-mode thresholds. A given value is fixed; an omitted one is searched under --max-frr.
-    parser.add_argument("--tau-h", type=float, default=None, help="ANOMALY mode: minimum normalized entropy to count as uncertain (0-1).")
-    parser.add_argument("--tau-b", type=float, default=None, help="ANOMALY mode: minimum distance to the Benign centroid (Benign radii) to count as far.")
-
+    parser.add_argument("--mode", choices=["unknown", "anomaly"], default=None, help="Rejection mode (default: unknown).")
+    parser.add_argument("--anomaly", action="store_true", help="Deprecated alias for --mode anomaly.")
+    parser.add_argument("--uncertainty", choices=["confidence", "entropy"], default=None,help="Classifier uncertainty score (default: confidence; legacy --anomaly defaults to entropy).")
+    parser.add_argument("--uncertainty-threshold", type=float, default=None,help="Fix the selected uncertainty threshold; accepts legacy --tau-c/--tau-h aliases.")
+    parser.add_argument("--distance-threshold", type=float, default=None,help="Fix the selected geometric threshold; accepts legacy --tau-d/--tau-b aliases.")
+    parser.add_argument("--tau-c", type=float, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--tau-h", type=float, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--tau-d", type=float, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--tau-b", type=float, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--max-frr", type=float, default=0.05, help="Budget for the threshold search: max share of known validation samples rejected/flagged (default: 0.05).")
     parser.add_argument("--scale-quantile", type=float, default=0.95, help="Distance unit: this quantile of a class's training distances to its centroid (default: 0.95).")
     parser.add_argument("--require-agreement", action="store_true", help="UNKNOWN mode ablation: also reject when the nearest centroid is not the predicted class.")
@@ -85,18 +60,43 @@ def parse_args():
 
     args = parser.parse_args()
 
-    if args.anomaly and (args.tau_c is not None or args.tau_d is not None):
-        parser.error("--tau-c/--tau-d belong to UNKNOWN mode; with --anomaly use --tau-h/--tau-b.")
-    if not args.anomaly and (args.tau_h is not None or args.tau_b is not None):
-        parser.error("--tau-h/--tau-b need --anomaly.")
-    for name in ("tau_c", "tau_h"):
-        value = getattr(args, name)
-        if value is not None and not 0.0 <= value <= 1.0:
-            parser.error(f"--{name.replace('_', '-')} must be in [0, 1]")
-    for name in ("tau_d", "tau_b"):
-        value = getattr(args, name)
-        if value is not None and (not np.isfinite(value) or value < 0.0):
-            parser.error(f"--{name.replace('_', '-')} must be a finite non-negative number")
+    if args.mode is None:
+        args.mode = "anomaly" if args.anomaly or args.tau_h is not None or args.tau_b is not None else "unknown"
+    elif args.anomaly and args.mode != "anomaly":
+        parser.error("--anomaly cannot be combined with --mode unknown.")
+
+    if args.uncertainty is None:
+        args.uncertainty = "entropy" if args.anomaly or args.tau_h is not None else "confidence"
+    if args.tau_c is not None and args.tau_h is not None:
+        parser.error("Use only one legacy uncertainty threshold: --tau-c or --tau-h.")
+    if args.mode == "unknown" and args.tau_h is not None:
+        parser.error("--tau-h is the legacy ANOMALY uncertainty threshold; use --uncertainty-threshold for UNKNOWN mode.")
+    if args.tau_c is not None and args.uncertainty != "confidence":
+        parser.error("--tau-c is only valid with --uncertainty confidence.")
+    if args.tau_h is not None and args.uncertainty != "entropy":
+        parser.error("--tau-h is only valid with --uncertainty entropy.")
+    legacy_u = args.tau_c if args.tau_c is not None else args.tau_h
+    if args.uncertainty_threshold is not None and legacy_u is not None:
+        parser.error("Do not combine --uncertainty-threshold with --tau-c/--tau-h.")
+    args.uncertainty_threshold = args.uncertainty_threshold if args.uncertainty_threshold is not None else legacy_u
+
+    if args.tau_d is not None and args.tau_b is not None:
+        parser.error("Use only one legacy distance threshold: --tau-d or --tau-b.")
+    if args.mode == "unknown" and args.tau_b is not None:
+        parser.error("--tau-b is the legacy ANOMALY threshold; use --distance-threshold in the selected mode.")
+    if args.mode == "anomaly" and args.tau_d is not None:
+        parser.error("--tau-d is the legacy UNKNOWN threshold; use --distance-threshold in the selected mode.")
+    legacy_d = args.tau_d if args.tau_d is not None else args.tau_b
+    if args.distance_threshold is not None and legacy_d is not None:
+        parser.error("Do not combine --distance-threshold with --tau-d/--tau-b.")
+    args.distance_threshold = args.distance_threshold if args.distance_threshold is not None else legacy_d
+
+    if args.uncertainty_threshold is not None and not 0.0 <= args.uncertainty_threshold <= 1.0:
+        parser.error("--uncertainty-threshold must be in [0, 1].")
+    if args.distance_threshold is not None and (not np.isfinite(args.distance_threshold) or args.distance_threshold < 0.0):
+        parser.error("--distance-threshold must be a finite non-negative number.")
+    if args.require_agreement and args.mode == "anomaly":
+        parser.error("--require-agreement applies only to UNKNOWN predicted-class centroids.")
     if not 0.0 < args.max_frr < 1.0:
         parser.error("--max-frr must be in (0, 1)")
     if not 0.5 <= args.scale_quantile < 1.0:
@@ -105,242 +105,237 @@ def parse_args():
     return args
 
 
-# ---------------------------------------------------------------------------
-# UNKNOWN mode
-# ---------------------------------------------------------------------------
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
-def calibrate_unknown(args, experiment, train_embeddings, train_labels, val_logits, val_embeddings, y_val, masks, show):
+
+def _calibrate(args, experiment, train_embeddings, train_labels, val_logits, val_embeddings, y_val):
     class_names = experiment["class_names"]
-    known_mask, pseudo_mask = masks
-    needs = {"confidence": ("tau_c",), "distance": ("tau_d",), "combined": ("tau_c", "tau_d")}
-
-    centroids = CentroidModel(args.metric, quantile=args.scale_quantile).fit(train_embeddings, train_labels, len(class_names))
-    scores = compute_scores(val_logits, val_embeddings, centroids)
-    known, pseudo = subset(scores, known_mask), subset(scores, pseudo_mask)
-
-    print(f"Distance unit: 1.0 = {args.scale_quantile:.0%} quantile of each class's training distances to its centroid")
-    print("Class scales (raw distance that equals 1.0): " + ", ".join(f"{c} {s:.2f}" for c, s in zip(class_names, centroids.scales)))
-    aurocs = auroc(known, pseudo)
-    print(f"AUROC known vs DoS | confidence {aurocs['confidence']:.4f} | distance {aurocs['distance']:.4f}")
-
-    closed_labels = np.asarray(class_names, dtype=object)[scores["pred"]]
-    results, curves, chosen = {}, {}, {}
-
-    for method in METHODS:
-        curves[method] = tradeoff_curve(known, pseudo, method, args.require_agreement)
-
-        # Every threshold this method uses was given -> evaluate as is.
-        # Otherwise keep the given ones fixed and search the rest under the budget.
-        if all(getattr(args, name) is not None for name in needs[method]):
-            tau_c = args.tau_c if method in ("confidence", "combined") else 0.0
-            tau_d = args.tau_d if method in ("distance", "combined") else np.inf
-            selection = {
-                "method": method,
-                "feasible": True,
-                "selection": "manual",
-                "tau_c": float(tau_c),
-                "tau_d": float(tau_d),
-                "known_false_rejection": float(1.0 - accept_mask(known, method, tau_c, tau_d, args.require_agreement).mean()),
-                "pseudo_unknown_rejection": float(1.0 - accept_mask(pseudo, method, tau_c, tau_d, args.require_agreement).mean()),
-            }
-        else:
-            selection = search_thresholds(known, pseudo, method, args.max_frr, args.require_agreement, tau_c=args.tau_c, tau_d=args.tau_d)
-            selection["selection"] = f"search (budget {args.max_frr:.0%})"
-            if not selection["feasible"]:
-                print(f"\n[{method}] no thresholds keep known rejection <= {args.max_frr:.0%}.")
-                results[method] = selection
-                continue
-
-        final_labels = apply_rule(scores, class_names, method, selection["tau_c"], selection["tau_d"], args.require_agreement)
-        selection["validation_report"] = open_set_report(y_val, final_labels, closed_labels, class_names)
-        results[method] = selection
-        chosen[method] = (selection["known_false_rejection"], selection["pseudo_unknown_rejection"])
-
-        print(f"\n[{method}] tau_c = {selection['tau_c']:.4f} | tau_d = {selection['tau_d']:.4f} | {selection['selection']}")
-        print(format_report(selection["validation_report"]))
-
-    any_search = any(r.get("selection", "").startswith("search") for r in results.values())
-    tag = f"Config {experiment['dataset']} | {experiment['loss_type']} | {args.metric}"
-    plot_tradeoff_curves(
-        curves, chosen,
-        title=f"{tag}\nValidation trade-off (AUROC conf {aurocs['confidence']:.3f}, dist {aurocs['distance']:.3f})",
-        save_path=args.experiment / f"calibration_curves_{args.metric}.png", show=show,
-        max_frr=args.max_frr if any_search else None,
-    )
-
-    combined = results.get("combined", {})
-    plot_score_histograms(
-        known, pseudo, {"tau_c": combined.get("tau_c"), "tau_d": combined.get("tau_d")},
-        title=f"{tag} | validation scores (combined thresholds)",
-        save_path=args.experiment / f"calibration_scores_{args.metric}.png", show=show,
-    )
-    if combined.get("feasible"):
-        final_labels = apply_rule(scores, class_names, "combined", combined["tau_c"], combined["tau_d"], args.require_agreement)
-        plot_outcome_table(
-            outcome_table(y_val, final_labels, class_names),
-            title=f"{tag} | validation, combined rule",
-            save_path=args.experiment / f"calibration_outcomes_{args.metric}.png", show=show,
+    scores = scores_from_logits(val_logits)
+    if args.mode == "unknown":
+        reference = CentroidModel(args.metric, quantile=args.scale_quantile).fit(
+            train_embeddings, train_labels, len(class_names)
         )
-
-    payload = {
-        "mode": "unknown",
-        "reject_label": UNKNOWN_LABEL,
-        "require_agreement": args.require_agreement,
-        "auroc_known_vs_pseudo": aurocs,
-        "centroids": centroids.to_dict(),
-        "methods": results,
-    }
-    return payload, args.experiment / f"rejection_{args.metric}.json"
-
-
-# ---------------------------------------------------------------------------
-# ANOMALY mode
-# ---------------------------------------------------------------------------
-
-def calibrate_anomaly(args, experiment, train_embeddings, train_labels, val_logits, val_embeddings, y_val, masks, show):
-    class_names = experiment["class_names"]
-    known_mask, pseudo_mask = masks
-    manual = args.tau_h is not None and args.tau_b is not None
-
-    if BENIGN_CLASS not in class_names:
-        raise ValueError(f"ANOMALY mode needs {BENIGN_CLASS} among the known classes.")
-    benign_index = class_names.index(BENIGN_CLASS)
-
-    benign = BenignReference(args.metric, quantile=args.scale_quantile).fit(train_embeddings[train_labels == benign_index])
-    scores = compute_anomaly_scores(val_logits, val_embeddings, benign)
-    known, pseudo = subset(scores, known_mask), subset(scores, pseudo_mask)
-
-    print(f"Distance unit: 1.0 = {args.scale_quantile:.0%} quantile of Benign training distances to the Benign centroid (raw {benign.scale:.3f})")
-    aurocs = auroc(known, pseudo)
-    print(
-        f"AUROC known vs DoS | confidence {aurocs['confidence']:.4f} | entropy {aurocs['entropy']:.4f} | "
-        f"distance to Benign {aurocs['benign_distance']:.4f}"
-    )
-
-    y_known = y_val[known_mask]
-    for name, group in (("Benign (val)", y_known == BENIGN_CLASS), ("known attacks (val)", y_known != BENIGN_CLASS)):
-        d = known["dist_benign"][group]
-        print(f"  distance to Benign, {name:<20} median {np.median(d):6.2f} | 5th pct {np.quantile(d, 0.05):6.2f}")
-    print(f"  distance to Benign, {'DoS (val)':<20} median {np.median(pseudo['dist_benign']):6.2f} | 5th pct {np.quantile(pseudo['dist_benign'], 0.05):6.2f}")
-
-    # Both given -> evaluate as is. Otherwise keep the given one fixed and search the other.
-    if manual:
-        selection = {
-            "method": "anomaly",
-            "feasible": True,
-            "selection": "manual",
-            "tau_h": float(args.tau_h),
-            "tau_b": float(args.tau_b),
-            "known_false_rejection": float(anomaly_mask(known, args.tau_h, args.tau_b).mean()),
-            "pseudo_unknown_rejection": float(anomaly_mask(pseudo, args.tau_h, args.tau_b).mean()),
+        all_distances = reference.distances(val_embeddings)
+        scores["dist_pred"] = all_distances[np.arange(len(scores["pred"])), scores["pred"]]
+        scores["nearest"] = all_distances.argmin(axis=1)
+        scores["agree"] = scores["nearest"] == scores["pred"]
+        distance_key = "dist_pred"
+        reference_payload = reference.to_dict()
+        method_specs = {
+            "uncertainty_only": (args.uncertainty, False),
+            "distance_only": (None, True),
+            "uncertainty_and_distance": (args.uncertainty, True),
         }
     else:
-        selection = search_anomaly_thresholds(known, pseudo, args.max_frr, tau_h=args.tau_h, tau_b=args.tau_b)
-        selection["selection"] = f"search (budget {args.max_frr:.0%})"
+        if BENIGN_CLASS not in class_names:
+            raise ValueError(f"ANOMALY mode requires {BENIGN_CLASS} to be a known class.")
+        benign_idx = class_names.index(BENIGN_CLASS)
+        reference = BenignReference(args.metric, quantile=args.scale_quantile).fit(
+            train_embeddings[train_labels == benign_idx]
+        )
+        scores["dist_benign"] = reference.distance(val_embeddings)
+        distance_key = "dist_benign"
+        reference_payload = reference.to_dict()
+        method_specs = {
+            "uncertainty_only": (args.uncertainty, False),
+            "benign_distance_only": (None, True),
+            "uncertainty_and_benign_distance": (args.uncertainty, True),
+        }
+
+    known_mask = np.isin(y_val, class_names)
+    pseudo_mask = y_val == PSEUDO_UNKNOWN_CLASS
+    known_scores = {key: value[known_mask] for key, value in scores.items()}
+    pseudo_scores = {key: value[pseudo_mask] for key, value in scores.items()}
+    aurocs = auroc(known_scores, pseudo_scores)
+    results = {}
+    for method, (uncertainty, uses_distance) in method_specs.items():
+        selection = calibrate_rule(
+            known_scores, pseudo_scores, mode=args.mode, uncertainty=uncertainty,
+            use_distance=uses_distance,
+            distance_key=distance_key if uses_distance else None,
+            max_frr=args.max_frr,
+            uncertainty_threshold=args.uncertainty_threshold if uncertainty is not None else None,
+            distance_threshold=args.distance_threshold if uses_distance else None,
+            require_agreement=args.require_agreement,
+        )
         if not selection["feasible"]:
-            raise ValueError(f"The fixed threshold already flags more than {args.max_frr:.0%} of the known samples.")
+            results[method] = selection
+            continue
 
-    closed_labels = np.asarray(class_names, dtype=object)[scores["pred"]]
-    final_labels = apply_anomaly_rule(scores, class_names, selection["tau_h"], selection["tau_b"])
-    selection["validation_report"] = open_set_report(y_val, final_labels, closed_labels, class_names, reject_label=ANOMALY_LABEL)
+        thresholds = selection["thresholds"]
+        u_name = None if uncertainty is None else (
+            "confidence_threshold" if uncertainty == "confidence" else "normalized_entropy_threshold"
+        )
+        labels = apply_calibrated_rule(
+            scores, class_names, args.mode, uncertainty,
+            thresholds.get(u_name) if u_name else None,
+            distance_key if uses_distance else None,
+            thresholds.get("distance_threshold"), args.require_agreement,
+        )
+        selection["validation_report"] = open_set_report(
+            y_val, labels, np.asarray(class_names, dtype=object)[scores["pred"]], class_names,
+            reject_label=UNKNOWN_LABEL if args.mode == "unknown" else ANOMALY_LABEL,
+        )
+        selection["validation_outcomes"] = outcome_table(
+            y_val, labels, class_names,
+            reject_label=UNKNOWN_LABEL if args.mode == "unknown" else ANOMALY_LABEL,
+        ).astype(int).to_dict(orient="index")
+        results[method] = selection
 
-    print(f"\n[anomaly] tau_h = {selection['tau_h']:.4f} | tau_b = {selection['tau_b']:.4f} | {selection['selection']}")
-    print(format_report(selection["validation_report"]))
+    return scores, method_specs, results, reference_payload, aurocs, known_scores, pseudo_scores
 
-    tag = f"Config {experiment['dataset']} | {experiment['loss_type']} | {args.metric} | ANOMALY mode"
-    plot_tradeoff_curves(
-        {"anomaly": anomaly_tradeoff_curve(known, pseudo, selection["tau_b"])},
-        {"anomaly": (selection["known_false_rejection"], selection["pseudo_unknown_rejection"])},
-        title=f"{tag}\nEntropy sweep at tau_b = {selection['tau_b']:.2f} (AUROC entropy {aurocs['entropy']:.3f})",
-        save_path=args.experiment / f"anomaly_curve_{args.metric}.png", show=show,
-        max_frr=None if manual else args.max_frr,
-    )
-    plot_anomaly_histograms(
-        {
-            "Benign": subset(known, y_known == BENIGN_CLASS),
-            "known attacks": subset(known, y_known != BENIGN_CLASS),
-            "DoS (pseudo-unknown)": pseudo,
-        },
-        {"tau_h": selection["tau_h"], "tau_b": selection["tau_b"]},
-        title=f"{tag} | validation scores",
-        save_path=args.experiment / f"anomaly_scores_{args.metric}.png", show=show,
-    )
-    plot_outcome_table(
-        outcome_table(y_val, final_labels, class_names, reject_label=ANOMALY_LABEL),
-        title=f"{tag} | validation",
-        save_path=args.experiment / f"anomaly_outcomes_{args.metric}.png", show=show,
-    )
-
-    payload = {
-        "mode": "anomaly",
-        "reject_label": ANOMALY_LABEL,
-        "auroc_known_vs_pseudo": aurocs,
-        "benign_reference": benign.to_dict(),
-        "methods": {"anomaly": selection},
-    }
-    return payload, args.experiment / f"anomaly_{args.metric}.json"
-
-
-# ---------------------------------------------------------------------------
 
 def main():
     args = parse_args()
-
     experiment = load_experiment(args.experiment, args.checkpoint)
     class_names = experiment["class_names"]
-    given = [f"--{n.replace('_', '-')} {getattr(args, n)}" for n in ("tau_c", "tau_d", "tau_h", "tau_b") if getattr(args, n) is not None]
-    threshold_text = (f"fixed {', '.join(given)}; " if given else "") + f"others searched with budget {args.max_frr:.0%}"
 
-    print(f"Experiment: {args.experiment} ({args.checkpoint}.pt, epoch {experiment['checkpoint_epoch']})")
-    print(f"Dataset: {experiment['dataset']} | Features: {experiment['feature_set']} | Loss: {experiment['loss_type']}")
-    print(f"Mode: {'ANOMALY' if args.anomaly else 'UNKNOWN'} | Metric: {args.metric} | Thresholds: {threshold_text}")
-
-    # Reference centroids come from REAL training rows only (no SMOTE samples).
     X_train, y_train = load_split(experiment, "train", real_rows_only=True)
     train_labels = encode_known(y_train, class_names)
     if np.any(train_labels < 0):
         raise ValueError("Training split contains classes outside the known set.")
     _, train_embeddings = compute_outputs(experiment, X_train, args.batch_size, args.precision)
 
-    # Validation: known classes + DoS pseudo-unknown.
     X_val, y_val = load_split(experiment, "validation")
     y_val = np.asarray(y_val, dtype=object)
     val_logits, val_embeddings = compute_outputs(experiment, X_val, args.batch_size, args.precision)
-
     known_mask = np.isin(y_val, class_names)
     pseudo_mask = y_val == PSEUDO_UNKNOWN_CLASS
     unexpected = sorted(set(y_val[~known_mask & ~pseudo_mask]))
     if unexpected:
         raise ValueError(f"Validation contains classes that are neither known nor DoS: {unexpected}")
-    print(f"Centroids from {len(X_train)} real training rows | Validation: {known_mask.sum()} known, {pseudo_mask.sum()} DoS\n")
+    if not known_mask.any() or not pseudo_mask.any():
+        raise ValueError("Validation must contain known classes and DoS pseudo-unknown samples.")
 
-    calibrate = calibrate_anomaly if args.anomaly else calibrate_unknown
-    payload, out_json = calibrate(
-        args, experiment, train_embeddings, train_labels, val_logits, val_embeddings, y_val,
-        (known_mask, pseudo_mask), show=not args.no_show,
+    args.uncertainty = args.uncertainty or "confidence"
+    scores, method_specs, methods, reference, aurocs, known_scores, pseudo_scores = _calibrate(
+        args, experiment, train_embeddings, train_labels, val_logits, val_embeddings, y_val
     )
+    now = datetime.now().astimezone()
+    run_id = now.strftime("%Y%m%dT%H%M%S%f%z")
+    artifact_stem = f"rejection_v2_{args.mode}_{args.uncertainty}_{args.metric}_{run_id}"
+    checkpoint_path = args.experiment / f"{args.checkpoint}.pt"
 
     payload = {
-        "created": datetime.now().isoformat(timespec="seconds"),
-        "experiment": str(args.experiment),
-        "checkpoint": args.checkpoint,
-        "checkpoint_epoch": experiment["checkpoint_epoch"],
-        "dataset": experiment["dataset"],
-        "feature_set": experiment["feature_set"],
-        "loss_type": experiment["loss_type"],
+        "schema_version": 2,
+        "created": now.isoformat(timespec="microseconds"),
+        "mode": args.mode,
+        "uncertainty_score": args.uncertainty,
+        "validation_auroc": {
+            "positive_class": PSEUDO_UNKNOWN_CLASS,
+            "negative_population": "known validation classes",
+            "score_direction": {
+                "confidence": "lower confidence indicates DoS",
+                "entropy": "higher normalized entropy indicates DoS",
+                "distance": "higher geometric distance indicates DoS",
+                "benign_distance": "higher distance from Benign indicates DoS",
+            },
+            "values": aurocs,
+        },
+        "model": {
+            "type": "MLPClassifier",
+            "experiment": str(args.experiment.resolve()),
+            "dataset": experiment["dataset"],
+            "feature_set": experiment["feature_set"],
+            "loss_type": experiment["loss_type"],
+            "config": experiment["config"],
+            "checkpoint": args.checkpoint,
+            "checkpoint_epoch": experiment["checkpoint_epoch"],
+            "checkpoint_sha256": _sha256(checkpoint_path),
+        },
         "class_names": class_names,
-        "pseudo_unknown_class": PSEUDO_UNKNOWN_CLASS,
-        "metric": args.metric,
-        "scale_quantile": args.scale_quantile,
-        "fixed_thresholds": {n: getattr(args, n) for n in ("tau_c", "tau_d", "tau_h", "tau_b") if getattr(args, n) is not None},
-        "max_frr": args.max_frr,
-        **payload,
+        "calibration": {
+            "split": "validation",
+            "pseudo_unknown_class": PSEUDO_UNKNOWN_CLASS,
+            "known_sample_count": int(known_mask.sum()),
+            "dos_sample_count": int(pseudo_mask.sum()),
+            "max_known_false_rejection_rate": args.max_frr,
+            "objective": "maximize DoS rejection subject to the global known validation FRR budget",
+        },
+        "distance_reference": {
+            "type": "predicted_class_centroid" if args.mode == "unknown" else "benign_centroid",
+            "metric": args.metric,
+            "scale_quantile": args.scale_quantile,
+            "parameters": reference,
+        },
+        "require_agreement": bool(args.require_agreement),
+        "methods": methods,
     }
-    with open(out_json, "w", encoding="utf-8") as f:
-        # tau_d = inf (confidence-only) or tau_h = inf (nothing flagged) is written as Infinity.
-        json.dump(payload, f, indent=2)
+    out_json = args.experiment / f"{artifact_stem}.json"
+    with out_json.open("x", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, allow_nan=False)
 
-    print(f"\nSaved {out_json.name} and figures to {args.experiment}")
+    # Save a mode- and score-aware trade-off plot and versioned outcome figures.
+    curves, chosen = {}, {}
+    for method, (uncertainty, uses_distance) in method_specs.items():
+        result = methods.get(method, {})
+        if not result.get("feasible"):
+            continue
+        distance_key = "dist_pred" if args.mode == "unknown" else "dist_benign"
+        distance_threshold = result["thresholds"].get("distance_threshold") if uses_distance and uncertainty else None
+        curves[method] = rule_tradeoff_curve(
+            known_scores, pseudo_scores, mode=args.mode, uncertainty=uncertainty,
+            distance_key=distance_key if uses_distance else None,
+            distance_threshold=distance_threshold, require_agreement=args.require_agreement,
+        )
+        chosen[method] = (result["known_false_rejection"], result["pseudo_unknown_rejection"])
+    auc_summary = " | ".join(
+        f"{name} {value:.4f}" for name, value in aurocs.items()
+    )
+    print(f"AUROC known vs DoS | {auc_summary}")
+    plot_tradeoff_curves(
+        curves, chosen,
+        title=f"{args.mode} / {args.uncertainty} | validation trade-off (AUROC: {auc_summary})",
+        save_path=args.experiment / f"{artifact_stem}_tradeoff.png",
+        show=not args.no_show,
+        max_frr=args.max_frr,
+    )
+
+    combined_method = (
+        "uncertainty_and_distance" if args.mode == "unknown"
+        else "uncertainty_and_benign_distance"
+    )
+    combined_result = methods.get(combined_method, {})
+    combined_thresholds = combined_result.get("thresholds", {}) if combined_result.get("feasible") else {}
+    plot_score_histograms(
+        known_scores,
+        pseudo_scores,
+        combined_thresholds,
+        title=(
+            f"Config {experiment['dataset']} | {experiment['loss_type']} | {args.metric} | "
+            "validation scores (combined thresholds)"
+        ),
+        save_path=args.experiment / f"{artifact_stem}_scores.png",
+        show=not args.no_show,
+        uncertainty=args.uncertainty,
+        mode=args.mode,
+    )
+
+    # Save versioned outcome figures without replacing prior experiment outputs.
+    for method, result in methods.items():
+        if not result.get("feasible"):
+            continue
+        rows = result["validation_outcomes"]
+        table = pd.DataFrame.from_dict(rows, orient="index")
+        plot_outcome_table(
+            table, title=f"{args.mode} / {args.uncertainty} | {method} | validation calibration",
+            save_path=args.experiment / f"{artifact_stem}_{method}.png",
+            show=(not args.no_show) and method.endswith("distance"),
+        )
+
+    print(f"Mode: {args.mode} | Uncertainty: {args.uncertainty} | Metric: {args.metric}")
+    print(f"Calibration samples: {known_mask.sum()} known, {pseudo_mask.sum()} DoS")
+    for method, result in methods.items():
+        if result.get("feasible"):
+            print(f"{method}: FRR={result['known_false_rejection']:.2%}, DoS rejection={result['pseudo_unknown_rejection']:.2%}, thresholds={result['thresholds']}")
+        else:
+            print(f"{method}: no feasible thresholds under FRR <= {args.max_frr:.2%}")
+    print(f"Saved new calibration artifact: {out_json}")
 
 
 if __name__ == "__main__":

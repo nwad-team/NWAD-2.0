@@ -1,27 +1,26 @@
 
-from pathlib import Path
+import argparse
 import logging
+import sys
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from pandas.plotting import scatter_matrix
 
-from data.data_loading import load_dataset
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from preprocessing_data import RAW_FILES, UNSW_COLUMNS, load_raw_dataset, normalize_class_name
 
 
 # =========================================================
 # Configuration
 # =========================================================
 
-OUTPUT_DIR = (
-    Path(__file__).resolve().parent
-    / "dataset"
-    / "processed"
-    / "feature_analysis"
-)
-
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+OUTPUT_DIR = PROJECT_ROOT / "results" / "feature_analysis"
 
 RANDOM_STATE = 42
 CORRELATION_SAMPLE_SIZE = 100_000
@@ -32,6 +31,52 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(levelname)s: %(message)s",
 )
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Explore UNSW-NB15 class, port, correlation, and feature distributions."
+    )
+    parser.add_argument(
+        "--ports-only",
+        action="store_true",
+        help="Generate only the source/destination port charts.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=OUTPUT_DIR,
+        help="Directory for generated plots and CSV files (default: results/feature_analysis).",
+    )
+    return parser.parse_args()
+
+
+def load_port_analysis_data() -> pd.DataFrame:
+    """Load only the four columns required for the port-by-class charts."""
+    needed = ["sport", "dsport", "attack_cat", "label"]
+    frames = []
+    for path in RAW_FILES:
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing raw dataset file: {path}")
+        logging.info("Loading port-analysis columns from %s", path.name)
+        frames.append(
+            pd.read_csv(
+                path,
+                header=None,
+                names=UNSW_COLUMNS,
+                usecols=needed,
+                low_memory=False,
+            )
+        )
+
+    df = pd.concat(frames, ignore_index=True)
+    df["attack_cat"] = df["attack_cat"].map(normalize_class_name)
+    benign = df["attack_cat"].eq("Unknown") & pd.to_numeric(
+        df["label"], errors="coerce"
+    ).eq(0)
+    df.loc[benign, "attack_cat"] = "Benign"
+    df = df.loc[df["attack_cat"] != "Unknown"].copy()
+    return prepare_data(df)
 
 
 # =========================================================
@@ -55,6 +100,7 @@ def prepare_data(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def save_plot(filename: str) -> None:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     path = OUTPUT_DIR / filename
     plt.tight_layout()
     plt.savefig(path, dpi=180, bbox_inches="tight")
@@ -355,9 +401,23 @@ def plot_scatter_matrix(df: pd.DataFrame) -> None:
 # =========================================================
 
 def main() -> None:
-    logging.info("Loading dataset...")
-    df = load_dataset()
-    df = prepare_data(df)
+    global OUTPUT_DIR
+    args = parse_args()
+    OUTPUT_DIR = args.output_dir.expanduser()
+    if not OUTPUT_DIR.is_absolute():
+        OUTPUT_DIR = (Path.cwd() / OUTPUT_DIR).resolve()
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    if args.ports_only:
+        logging.info("Loading only source/destination ports and labels...")
+        df = load_port_analysis_data()
+        logging.info("Port-analysis dataset shape: %s", df.shape)
+        plot_ports_by_class(df)
+        logging.info("Port charts saved to %s", OUTPUT_DIR)
+        return
+
+    logging.info("Loading full dataset...")
+    df = prepare_data(load_raw_dataset())
 
     logging.info("Dataset shape: %s", df.shape)
 
