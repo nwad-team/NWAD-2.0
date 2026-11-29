@@ -13,6 +13,7 @@ from sklearn.metrics import classification_report, roc_auc_score
 from data.data_loading import get_processed_dataset_path
 from utilis.experiment import ANOMALY_LABEL, PSEUDO_UNKNOWN_CLASS, UNKNOWN_LABEL, compute_outputs, load_experiment, load_split
 from utilis.plots import plot_confusion_matrix, plot_outcome_table
+from utilis.provenance import binary_decision_auc, checkpoint_metric_record
 from utilis.rejection import (
     METHODS,
     METRICS,
@@ -219,8 +220,8 @@ def _audit_counts(y, final_labels, class_names, reject_label):
     }
 
 
-def _test_auroc(y, scores, class_names):
-    """Post-hoc AUROC from continuous confidence/distance scores; no combined score."""
+def _test_auroc(y, scores, class_names, combined_rejected=None):
+    """Post-hoc continuous-score AUROC plus a separately named binary decision AUC."""
     y = np.asarray(y, dtype=object)
     known = np.isin(y, class_names)
     unknown = ~known
@@ -262,10 +263,29 @@ def _test_auroc(y, scores, class_names):
             "confidence_auroc": float(roc_auc_score(category_target, 1.0 - confidence[selected])),
             "distance_auroc": float(roc_auc_score(category_target, distance[selected])),
         }
+    combined_binary = None
+    if combined_rejected is not None:
+        combined_rejected = np.asarray(combined_rejected, dtype=bool)
+        if len(combined_rejected) != len(y):
+            raise ValueError("Combined rejection decisions are not aligned with test labels.")
+        combined_binary = {
+            "score_definition": "1 for rejected by the combined rule; 0 for accepted",
+            "metric_type": "binary-decision AUROC at the calibrated operating point",
+            "unknown_positive_count": int(np.sum(unknown & combined_rejected)),
+            "unknown_sample_count": int(unknown.sum()),
+            "known_accepted_count": int(np.sum(known & ~combined_rejected)),
+            "known_sample_count": int(known.sum()),
+            "auroc": binary_decision_auc(unknown, combined_rejected),
+        }
+
     return {
         "aggregate_known_vs_all_unknown": aggregate,
         "per_unknown_category_vs_known": per_category,
+        # Retained for schema compatibility: this implementation has no
+        # continuous combined score. The binary operating-point AUROC above
+        # must not be interpreted as a continuous ranking metric.
         "combined_auroc": None,
+        "combined_decision_binary_auroc": combined_binary,
     }
 
 
@@ -356,6 +376,12 @@ def main():
         checkpoint_sha256 = _sha256_file(args.experiment / f"{calibration['checkpoint']}.pt")
 
     class_names = experiment["class_names"]
+    checkpoint_metrics = checkpoint_metric_record(
+        args.experiment / "history.csv",
+        experiment["checkpoint_epoch"],
+        experiment.get("checkpoint_val_macro_f1"),
+        experiment.get("best_val_macro_f1"),
+    )
     X, y = load_split(experiment, args.split)
     source_row_index = X.index.to_numpy(copy=True)
     if not np.array_equal(source_row_index, y.index.to_numpy()):
@@ -380,7 +406,12 @@ def main():
             result["report"]["audit_counts"] = _audit_counts(
                 y, decision_labels[method], class_names, reject_label
             )
-        test_auroc = _test_auroc(y, scores, class_names)
+        combined_labels = decision_labels.get("uncertainty_and_distance")
+        combined_rejected = (
+            np.asarray(combined_labels, dtype=object) == reject_label
+            if combined_labels is not None and args.mode == "unknown" else None
+        )
+        test_auroc = _test_auroc(y, scores, class_names, combined_rejected)
         if args.mode == "unknown":
             required = {"uncertainty_only", "distance_only", "uncertainty_and_distance"}
             if not required.issubset(decision_labels):
@@ -477,6 +508,7 @@ def main():
                 "checkpoint_sha256": checkpoint_sha256,
                 "training_config": experiment["config"],
             },
+            "checkpoint_metrics": checkpoint_metrics,
             "split_inventory": {
                 "sample_count": int(len(y)),
                 "class_counts": {str(name): int(np.sum(y == name)) for name in sorted(set(y))},

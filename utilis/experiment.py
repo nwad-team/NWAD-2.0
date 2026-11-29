@@ -45,6 +45,15 @@ def load_experiment(experiment_dir: Path, checkpoint: str = "best", device=None)
         "config": config,
         "checkpoint": checkpoint,
         "checkpoint_epoch": int(state["epoch"]),
+        # Validation metadata is copied from the selected checkpoint so final
+        # evaluation reports can identify the exact score used for selection.
+        "checkpoint_val_macro_f1": (
+            float(state["val_macro_f1"]) if state.get("val_macro_f1") is not None else None
+        ),
+        "best_val_macro_f1": (
+            float(state["best_val_macro_f1"])
+            if state.get("best_val_macro_f1") is not None else None
+        ),
         "class_names": list(state["class_names"]),
         "dataset": state["dataset"],
         "feature_set": state["feature_set"],

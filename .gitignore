@@ -38,6 +38,7 @@ outputs/
 # Generated experiment results and archives
 results/
 *.zip
+!artifacts/final_test_results_2026-11-28.zip
 
 # Generated plots and images
 *.png
